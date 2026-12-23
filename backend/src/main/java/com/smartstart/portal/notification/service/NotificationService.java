@@ -64,6 +64,7 @@ import java.util.LinkedHashMap;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Function;
@@ -241,8 +242,7 @@ public class NotificationService {
         } else {
             ctx = contextFactory.sample(month);
             List<ClassSession> sessions = classSessions.sessions(month, null);
-            ctx.put("scheduleTable", contextFactory.sessionTable(sessions, true));
-            ctx.put("classDates", contextFactory.compactDates(sessions));
+            putClassDates(ctx, sessions, null, true);
         }
         return new PreviewResponse(renderer.render(subject, ctx), renderer.render(body, ctx), recipients);
     }
@@ -360,10 +360,14 @@ public class NotificationService {
         MessagePreview out = new MessagePreview(new ArrayList<>(), new ArrayList<>());
         for (Map.Entry<ClassGroup, List<ClassSession>> e : byGroup.entrySet()) {
             for (Student student : studentRepository.findActiveInGroups(List.of(e.getKey().getId()))) {
+                List<ClassSession> own = e.getValue().stream().filter(s -> s.includes(student.getId())).toList();
+                if (own.isEmpty()) {
+                    continue; // every class this month is for other students of the batch
+                }
                 Map<String, String> ctx = contextFactory.forStudent(student, month);
                 ctx.put("className", e.getKey().getName());
-                ctx.put("scheduleTable", contextFactory.sessionTable(e.getValue(), false));
-                ctx.put("classDates", contextFactory.compactDates(e.getValue()));
+                ctx.put("scheduleTable", contextFactory.sessionTable(own, false));
+                ctx.put("classDates", contextFactory.compactDates(own));
                 familyDrafts(out, student, e.getKey(), NotificationType.SCHEDULE, wanted, ctx, template, BuiltInTemplates.MONTHLY_SCHEDULE,
                         smsTemplate, BuiltInTemplates.MONTHLY_SCHEDULE_SMS);
             }
@@ -414,6 +418,9 @@ public class NotificationService {
     @Transactional(readOnly = true)
     public MessagePreview classReminderDrafts(Long sessionId) {
         ClassSession session = classSessions.require(sessionId);
+        if (session.isCancelled()) {
+            throw new BadRequestException("CLASS_CANCELLED", "This class is cancelled, so there is nothing to remind parents about");
+        }
         MessagePreview out = new MessagePreview(new ArrayList<>(), new ArrayList<>());
         remindDrafts(out, session, availableChannels());
         return requireRecipients(out, availableChannels(), List.of(session.getClassGroup()));
@@ -432,22 +439,54 @@ public class NotificationService {
     public MessagePreview classChangeDrafts(ClassChangeRequest r) {
         ClassGroup group = classGroupRepository.findById(r.classGroupId())
                 .orElseThrow(() -> new NotFoundException("Class group", r.classGroupId()));
-        String change = contextFactory.describeChange(r);
-        NotificationType type = r.kind() == ChangeKind.CANCELLED ? NotificationType.CLASS_CANCELLED : NotificationType.SCHEDULE_CHANGE;
         NotificationTemplate template = templateRepository.findByNameIgnoreCase(BuiltInTemplates.CLASS_CHANGE.templateName()).orElse(null);
         NotificationTemplate smsTemplate = templateRepository.findByNameIgnoreCase(BuiltInTemplates.CLASS_CHANGE_SMS.templateName()).orElse(null);
         MessagePreview out = new MessagePreview(new ArrayList<>(), new ArrayList<>());
         for (Student student : studentRepository.findActiveInGroups(List.of(group.getId()))) {
-            Map<String, String> ctx = contextFactory.forStudent(student, YearMonth.from(r.date()));
+            ClassChangeRequest own = changeFor(student.getId(), r);
+            if (own == null) {
+                continue;
+            }
+            NotificationType type = own.kind() == ChangeKind.CANCELLED ? NotificationType.CLASS_CANCELLED : NotificationType.SCHEDULE_CHANGE;
+            Map<String, String> ctx = contextFactory.forStudent(student, YearMonth.from(own.date()));
             ctx.put("className", group.getName());
-            ctx.put("date", contextFactory.formatDate(r.date()));
-            ctx.put("time", r.startTime() + "–" + r.endTime());
-            ctx.put("location", r.location() == null || r.location().isBlank() ? "the usual location" : r.location().strip());
-            ctx.put("change", change);
+            ctx.put("date", contextFactory.formatDate(own.date()));
+            ctx.put("time", own.startTime() + "–" + own.endTime());
+            ctx.put("location", own.location() == null || own.location().isBlank() ? "the usual location" : own.location().strip());
+            ctx.put("change", contextFactory.describeChange(own));
             familyDrafts(out, student, group, type, availableChannels(), ctx, template, BuiltInTemplates.CLASS_CHANGE,
                     smsTemplate, BuiltInTemplates.CLASS_CHANGE_SMS);
         }
         return requireRecipients(out, availableChannels(), List.of(group));
+    }
+
+    /**
+     * The change as one student sees it, or null if it doesn't affect them. When a class's students change, those
+     * dropped see the old class cancelled and those added see a new class.
+     */
+    private static ClassChangeRequest changeFor(Long studentId, ClassChangeRequest r) {
+        boolean now = r.studentIds() == null || r.studentIds().contains(studentId);
+        if (r.kind() != ChangeKind.CHANGED) {
+            return now ? r : null;
+        }
+        boolean before = r.previousStudentIds() == null || r.previousStudentIds().contains(studentId);
+        if (now && before) {
+            boolean same = r.date().equals(r.previousDate()) && r.startTime().equals(r.previousStartTime())
+                    && r.endTime().equals(r.previousEndTime()) && Objects.equals(r.location(), r.previousLocation());
+            return same ? null : r;
+        }
+        if (now) {
+            return new ClassChangeRequest(ChangeKind.ADDED, r.classGroupId(), r.date(), r.startTime(), r.endTime(), r.location(),
+                    null, null, null, null, null, null);
+        }
+        if (before) {
+            return new ClassChangeRequest(ChangeKind.CANCELLED, r.classGroupId(),
+                    r.previousDate() == null ? r.date() : r.previousDate(),
+                    r.previousStartTime() == null ? r.startTime() : r.previousStartTime(),
+                    r.previousEndTime() == null ? r.endTime() : r.previousEndTime(),
+                    r.previousLocation(), null, null, null, null, null, null);
+        }
+        return null;
     }
 
     /**
@@ -480,12 +519,15 @@ public class NotificationService {
         return sms.isConfigured() ? EnumSet.of(NotificationChannel.EMAIL, NotificationChannel.SMS) : EnumSet.of(NotificationChannel.EMAIL);
     }
 
-    /** One reminder per active student in the class's batch: email to the parent, SMS if they opted in. */
+    /** One reminder per active student called to the class: email to the parent, SMS if they opted in. */
     private void remindDrafts(MessagePreview out, ClassSession session, Set<NotificationChannel> channels) {
         ClassGroup group = session.getClassGroup();
         NotificationTemplate template = templateRepository.findByNameIgnoreCase(BuiltInTemplates.CLASS_REMINDER.templateName()).orElse(null);
         NotificationTemplate smsTemplate = templateRepository.findByNameIgnoreCase(BuiltInTemplates.CLASS_REMINDER_SMS.templateName()).orElse(null);
         for (Student student : studentRepository.findActiveInGroups(List.of(group.getId()))) {
+            if (!session.includes(student.getId())) {
+                continue;
+            }
             Map<String, String> ctx = contextFactory.forStudent(student, YearMonth.from(session.getClassDate()));
             ctx.put("className", group.getName());
             ctx.put("date", contextFactory.formatDate(session.getClassDate()));
@@ -626,9 +668,26 @@ public class NotificationService {
         if (group != null) {
             ctx.put("className", group.getName());
         }
-        ctx.put("scheduleTable", contextFactory.sessionTable(sessions, group == null));
-        ctx.put("classDates", contextFactory.compactDates(sessions));
+        putClassDates(ctx, sessions, resolved.student(), group == null);
         return ctx;
+    }
+
+    /**
+     * {{scheduleTable}} / {{classDates}}. For one student: the classes they are called to. For a message shared by
+     * several families ({@code student} null): whole-batch classes, with those for selected students listed apart.
+     */
+    private void putClassDates(Map<String, String> ctx, List<ClassSession> sessions, Student student, boolean includeGroup) {
+        List<ClassSession> main = sessions.stream()
+                .filter(s -> student == null ? !s.isSelectedOnly() : s.includes(student.getId())).toList();
+        List<ClassSession> some = student != null ? List.of() : sessions.stream().filter(ClassSession::isSelectedOnly).toList();
+        String table = contextFactory.sessionTable(main, includeGroup);
+        String dates = contextFactory.compactDates(main);
+        if (!some.isEmpty()) {
+            table += "\n\nFor selected students only:\n" + contextFactory.sessionTable(some, includeGroup);
+            dates += "; for selected students only: " + contextFactory.compactDates(some);
+        }
+        ctx.put("scheduleTable", table);
+        ctx.put("classDates", dates);
     }
 
     /** Email addresses or, for SMS, E.164 numbers of opted-in parents (others are skipped, the preview shows the count). */

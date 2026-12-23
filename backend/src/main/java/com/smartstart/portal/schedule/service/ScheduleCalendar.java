@@ -1,7 +1,7 @@
 package com.smartstart.portal.schedule.service;
 
-import com.smartstart.portal.calendar.entity.ClassSession;
 import com.smartstart.portal.calendar.repository.ClassSessionRepository;
+import com.smartstart.portal.calendar.service.ClassDays;
 import com.smartstart.portal.schedule.entity.ScheduleDay;
 import com.smartstart.portal.schedule.dto.ScheduleDtos.ClassOccurrence;
 import com.smartstart.portal.schedule.entity.ScheduleSlot;
@@ -15,9 +15,7 @@ import java.time.YearMonth;
 import java.time.temporal.TemporalAdjusters;
 import java.util.ArrayList;
 import java.util.Comparator;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 
 /**
  * Class dates for fees ("classes scheduled") and the dashboard's upcoming classes. These come from the monthly
@@ -29,20 +27,17 @@ public class ScheduleCalendar {
 
     private final ClassSessionRepository sessionRepository;
 
-    /** Class days per batch on the class calendar in the month. Batches without classes are absent. */
+    /** Which days each student has class in the month. */
     @Transactional(readOnly = true)
-    public Map<Long, List<LocalDate>> classDatesByGroup(YearMonth month) {
-        Map<Long, List<LocalDate>> out = new HashMap<>();
-        for (ClassSession s : sessionRepository.findBetween(month.atDay(1), month.atEndOfMonth(), null)) {
-            out.computeIfAbsent(s.getClassGroup().getId(), k -> new ArrayList<>()).add(s.getClassDate());
-        }
-        return out;
+    public ClassDays classDays(YearMonth month) {
+        return new ClassDays(sessionRepository.findBetween(month.atDay(1), month.atEndOfMonth(), null));
     }
 
-    /** All classes between the two dates (inclusive), ordered by date and start time. */
+    /** All classes going ahead between the two dates (inclusive), ordered by date and start time. */
     @Transactional(readOnly = true)
     public List<ClassOccurrence> occurrences(LocalDate from, LocalDate to) {
         return sessionRepository.findBetween(from, to, null).stream()
+                .filter(s -> !s.isCancelled())
                 .map(s -> new ClassOccurrence(s.getId(), s.getClassDate(), ScheduleDay.of(s.getClassDate().getDayOfWeek()),
                         s.getStartTime(), s.getEndTime(), s.getClassGroup().getId(), s.getClassGroup().getName(), null,
                         s.getLocation(), null))

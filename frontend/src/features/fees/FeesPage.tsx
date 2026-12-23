@@ -196,7 +196,7 @@ export function FeesPage() {
       />
       {locked && (
         <p className="mb-3 rounded-md border bg-muted px-3 py-2 text-sm text-muted-foreground" role="status" data-testid="month-locked">
-          {formatMonth(month)} is a past month, so its fees are final. You can still record payments.
+          {formatMonth(month)} is a past month, so its fees are final, except that cancelling a class on the Class Calendar takes it off. You can still record payments.
         </p>
       )}
       {!locked && q.data && q.data.activeStudentsWithoutFee > 0 && q.data.rows.length > 0 && (

@@ -34,6 +34,7 @@ import java.time.Month;
 import java.time.YearMonth;
 import java.time.format.TextStyle;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -327,6 +328,10 @@ public class ChatTools {
         List<ClassSession> list = classSessions.sessions(month, batchId);
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("month", AppTime.monthLabel(month));
+        Map<Long, String> names = new HashMap<>();
+        if (list.stream().anyMatch(ClassSession::isSelectedOnly)) {
+            allStudents(new StudentFilter(null, null, null, null)).forEach(s -> names.put(s.id(), s.fullName()));
+        }
         out.put("classes", list.stream().map(s -> {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("date", s.getClassDate());
@@ -335,11 +340,21 @@ public class ChatTools {
             m.put("time", s.getStartTime() + "–" + s.getEndTime());
             m.put("location", s.getLocation());
             m.put("notes", s.getNotes());
+            m.put("students", s.isSelectedOnly()
+                    ? s.getStudentIds().stream().map(id -> names.getOrDefault(id, "student " + id)).sorted().toList()
+                    : "whole batch");
             return m;
         }).toList());
         Map<String, Long> perBatch = new LinkedHashMap<>();
         list.forEach(s -> perBatch.merge(s.getClassGroup().getName(), 1L, Long::sum));
         out.put("classesPerBatch", perBatch);
+        out.put("cancelledClasses", classSessions.cancelledSessions(month, batchId).stream().map(s -> {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("date", s.getClassDate());
+            m.put("batch", s.getClassGroup().getName());
+            m.put("reason", s.getCancelReason());
+            return m;
+        }).toList());
         if (list.isEmpty()) {
             out.put("note", "No classes are on the class calendar for this month.");
         }

@@ -12,12 +12,8 @@ public interface ClassSessionRepository extends JpaRepository<ClassSession, Long
 
     /** Sessions between two dates (inclusive), optionally for one batch, in date then batch order. */
     @Query("""
-            select s from ClassSession s join fetch s.classGroup g
+            select s from ClassSession s join fetch s.classGroup g left join fetch s.studentIds
             where s.classDate between :from and :to and (:groupId is null or g.id = :groupId)
             order by s.classDate, s.startTime, g.name""")
     List<ClassSession> findBetween(@Param("from") LocalDate from, @Param("to") LocalDate to, @Param("groupId") Long groupId);
-
-    boolean existsByClassGroupIdAndClassDate(Long classGroupId, LocalDate classDate);
-
-    boolean existsByClassGroupIdAndClassDateAndIdNot(Long classGroupId, LocalDate classDate, Long id);
 }

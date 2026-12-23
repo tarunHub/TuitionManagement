@@ -8,6 +8,8 @@ export const classCalendarApi = {
   create: (input: ClassSessionInput) => http.post<ClassSession>('/class-calendar', input).then((r) => r.data),
   update: (id: number, input: ClassSessionInput) => http.put<ClassSession>(`/class-calendar/${id}`, input).then((r) => r.data),
   remove: (id: number) => http.delete<void>(`/class-calendar/${id}`),
+  cancel: (id: number, reason?: string) => http.post<ClassSession>(`/class-calendar/${id}/cancel`, { reason }).then((r) => r.data),
+  restore: (id: number) => http.post<ClassSession>(`/class-calendar/${id}/restore`).then((r) => r.data),
   clear: (input: { from: string; to: string; classGroupId?: number; weekdays?: Weekday[] }) =>
     http.post<{ removed: number }>('/class-calendar/clear', input).then((r) => r.data),
   repeatWeekly: (input: RepeatWeeklyInput) =>

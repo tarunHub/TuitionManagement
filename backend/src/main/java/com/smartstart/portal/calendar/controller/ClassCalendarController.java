@@ -1,5 +1,6 @@
 package com.smartstart.portal.calendar.controller;
 
+import com.smartstart.portal.calendar.dto.ClassCalendarDtos.CancelRequest;
 import com.smartstart.portal.calendar.dto.ClassCalendarDtos.ClearRequest;
 import com.smartstart.portal.calendar.dto.ClassCalendarDtos.ClearResult;
 import com.smartstart.portal.calendar.dto.ClassCalendarDtos.SendScheduleRequest;
@@ -73,13 +74,25 @@ public class ClassCalendarController {
         service.delete(id);
     }
 
+    @Operation(summary = "Cancel a class: it stays on the calendar but comes off attendance and fees (past months too)")
+    @PostMapping("/{id}/cancel")
+    public SessionResponse cancel(@PathVariable Long id, @Valid @RequestBody CancelRequest request) {
+        return service.cancel(id, request.reason());
+    }
+
+    @Operation(summary = "Undo a cancellation: the class, its absences and its fees are put back")
+    @PostMapping("/{id}/restore")
+    public SessionResponse restore(@PathVariable Long id) {
+        return service.restore(id);
+    }
+
     @Operation(summary = "Remove classes in bulk between two dates, for one batch or all (attendance is kept)")
     @PostMapping("/clear")
     public ClearResult clear(@Valid @RequestBody ClearRequest request) {
         return service.clear(request);
     }
 
-    @Operation(summary = "Add a class on the chosen weekdays of a month (days that already have one are skipped)")
+    @Operation(summary = "Add a class on the chosen weekdays of a month (days when any of the chosen students already have one are skipped)")
     @PostMapping("/repeat-weekly")
     public RepeatWeeklyResult repeatWeekly(@Valid @RequestBody RepeatWeeklyRequest request) {
         return service.repeatWeekly(request);
