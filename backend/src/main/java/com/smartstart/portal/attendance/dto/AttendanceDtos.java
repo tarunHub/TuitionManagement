@@ -38,7 +38,7 @@ public final class AttendanceDtos {
             String classGroupName,
             /* index 0 = day 1; null = no class */
             List<AttendanceStatus> cells,
-            /* index 0 = day 1; true = the student's batch has a class that day on the class calendar */
+            /* index 0 = day 1; true = the student has a class that day on the class calendar */
             List<Boolean> scheduled,
             int present,
             int absent,

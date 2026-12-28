@@ -603,6 +603,12 @@ export interface ClassSession {
   endTime: string
   location: string | null
   notes: string | null
+  /** null = the whole batch; otherwise only these students. */
+  studentIds: number[] | null
+  studentNames: string[] | null
+  /** Stays on the calendar, but isn't scheduled, billed or reminded. */
+  cancelled: boolean
+  cancelReason: string | null
 }
 
 export interface ClassSessionInput {
@@ -612,6 +618,8 @@ export interface ClassSessionInput {
   endTime: string
   location?: string
   notes?: string
+  /** null = the whole batch. */
+  studentIds: number[] | null
 }
 
 export interface RepeatWeeklyInput {
@@ -621,6 +629,8 @@ export interface RepeatWeeklyInput {
   startTime: string
   endTime: string
   location?: string
+  /** null = the whole batch. */
+  studentIds: number[] | null
 }
 
 export interface ReminderSettings {
@@ -645,4 +655,7 @@ export interface ClassChangeInput {
   previousStartTime?: string
   previousEndTime?: string
   previousLocation?: string | null
+  /** Who the class is for, and was for before a change (null = the whole batch). */
+  studentIds: number[] | null
+  previousStudentIds?: number[] | null
 }

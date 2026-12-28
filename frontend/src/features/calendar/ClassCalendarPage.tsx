@@ -1,11 +1,13 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { ReviewMessagesDialog, type ReviewRequest } from './ReviewMessagesDialog'
+import { CancelClassDialog } from './CancelClassDialog'
+import { StudentPicker, useBatchStudents, type StudentSelection } from './StudentPicker'
 import { useForm } from 'react-hook-form'
 import { zodResolver } from '@hookform/resolvers/zod'
 import { z } from 'zod'
 import { format } from 'date-fns'
-import { Bell, Eraser, Loader2, Plus, Repeat, Send, Settings2, Trash2 } from 'lucide-react'
+import { Ban, Bell, Eraser, Loader2, Plus, Repeat, Send, Settings2, Trash2 } from 'lucide-react'
 import { toast } from 'sonner'
 import { classCalendarApi } from '@/api/classCalendarApi'
 import { notificationsApi } from '@/api/notificationsApi'
@@ -32,6 +34,8 @@ const WEEKDAYS: { value: Weekday; short: string }[] = [
   { value: 'SATURDAY', short: 'Sat' },
   { value: 'SUNDAY', short: 'Sun' },
 ]
+
+const PICK_ONE = 'Choose at least one student'
 
 /** One colour per batch so several batches on the same day stay readable. */
 const BATCH_COLOURS = [
@@ -72,25 +76,59 @@ function useInvalidate() {
   return () => {
     queryClient.invalidateQueries({ queryKey: ['class-calendar'] })
     queryClient.invalidateQueries({ queryKey: ['attendance'] })
+    queryClient.invalidateQueries({ queryKey: ['fees'] })
+    queryClient.invalidateQueries({ queryKey: ['fees-history'] })
+    queryClient.invalidateQueries({ queryKey: ['dashboard'] })
   }
 }
 
+function sameStudents(a: StudentSelection, b: StudentSelection) {
+  if (a === null || b === null) return a === b
+  return a.length === b.length && a.every((id) => b.includes(id))
+}
+
 /** Add or edit one class day. */
-function SessionDialog({ open, onOpenChange, session, defaults, onChanged, onReview }: {
+function SessionDialog({ open, onOpenChange, session, defaults, onChanged, onReview, onCancelClass }: {
   open: boolean
   onOpenChange: (o: boolean) => void
   session: ClassSession | null
   defaults: { date: string; classGroupId: number | '' ; startTime: string; endTime: string }
   /** After a save or removal: the page asks whether to tell parents. */
   onChanged: (change: ClassChangeInput) => void
+  onCancelClass: (s: ClassSession) => void
   onReview: (r: ReviewRequest) => void
 }) {
   const groups = useClassGroups()
   const invalidate = useInvalidate()
-  const { register, handleSubmit, reset, setError, formState } = useForm<SessionValues>({ resolver: zodResolver(sessionSchema) })
+  const { register, handleSubmit, reset, setError, watch, formState } = useForm<SessionValues>({ resolver: zodResolver(sessionSchema) })
+  const [students, setStudents] = useState<StudentSelection>(null)
+  const [studentError, setStudentError] = useState<string>()
+  const pick = (v: StudentSelection) => {
+    setStudents(v)
+    setStudentError(undefined)
+  }
+  const batchId = watch('classGroupId')
+  const date = watch('date') ?? ''
+
+  // The batch's other classes that day: their students can't be in this one too.
+  const roster = useBatchStudents(open && batchId ? Number(batchId) : null)
+  const month = date.slice(0, 7)
+  const day = useQuery({
+    queryKey: ['class-calendar', month, Number(batchId)],
+    queryFn: () => classCalendarApi.list(month, Number(batchId)),
+    enabled: open && !!batchId && /^\d{4}-\d{2}-\d{2}$/.test(date),
+  })
+  const others = (day.data ?? []).filter((s) => s.date === date && s.id !== session?.id && !s.cancelled)
+  const wholeBatch = others.find((s) => s.studentIds === null)
+  const taken = new Map(others.flatMap((s) => (s.studentIds ?? []).map((id) => [id, s.startTime] as const)))
+  // With part of the batch taken, "everyone" means everyone who is still free.
+  const chosen: StudentSelection = taken.size === 0
+    ? students
+    : (students ?? (roster.data?.content ?? []).map((s) => s.id)).filter((id) => !taken.has(id))
 
   useEffect(() => {
     if (!open) return
+    pick(session?.studentIds ?? null)
     reset(
       session
         ? { classGroupId: String(session.classGroupId), date: session.date, startTime: session.startTime, endTime: session.endTime, location: session.location ?? '', notes: session.notes ?? '' }
@@ -100,23 +138,26 @@ function SessionDialog({ open, onOpenChange, session, defaults, onChanged, onRev
 
   const save = useMutation({
     mutationFn: (v: SessionValues) => {
-      const input = { classGroupId: Number(v.classGroupId), date: v.date, startTime: v.startTime, endTime: v.endTime, location: v.location?.trim() || undefined, notes: v.notes?.trim() || undefined }
+      const input = { classGroupId: Number(v.classGroupId), date: v.date, startTime: v.startTime, endTime: v.endTime, location: v.location?.trim() || undefined, notes: v.notes?.trim() || undefined, studentIds: chosen }
       return session ? classCalendarApi.update(session.id, input) : classCalendarApi.create(input)
     },
     onSuccess: (s) => {
       toast.success(`${s.classGroupName} class saved for ${formatDate(s.date, 'EEE, MMM d')}`)
       invalidate()
       onOpenChange(false)
-      const base = { classGroupId: s.classGroupId, date: s.date, startTime: s.startTime, endTime: s.endTime, location: s.location }
+      const base = { classGroupId: s.classGroupId, date: s.date, startTime: s.startTime, endTime: s.endTime, location: s.location, studentIds: s.studentIds }
       if (!session) {
         onChanged({ kind: 'ADDED', ...base })
       } else if (
         session.date !== s.date || session.startTime !== s.startTime || session.endTime !== s.endTime ||
-        (session.location ?? null) !== (s.location ?? null) || session.classGroupId !== s.classGroupId
+        (session.location ?? null) !== (s.location ?? null) || session.classGroupId !== s.classGroupId ||
+        !sameStudents(session.studentIds, s.studentIds)
       ) {
         onChanged({
           kind: 'CHANGED', ...base,
           previousDate: session.date, previousStartTime: session.startTime, previousEndTime: session.endTime, previousLocation: session.location,
+          // In another batch everyone is new to the class, so they all get the same "changed" notice.
+          previousStudentIds: session.classGroupId === s.classGroupId ? session.studentIds : null,
         })
       }
     },
@@ -132,7 +173,7 @@ function SessionDialog({ open, onOpenChange, session, defaults, onChanged, onRev
       invalidate()
       onOpenChange(false)
       const r = session!
-      onChanged({ kind: 'CANCELLED', classGroupId: r.classGroupId, date: r.date, startTime: r.startTime, endTime: r.endTime, location: r.location })
+      onChanged({ kind: 'CANCELLED', classGroupId: r.classGroupId, date: r.date, startTime: r.startTime, endTime: r.endTime, location: r.location, studentIds: r.studentIds })
     },
     onError: (e) => toast.error(errorMessage(e)),
   })
@@ -153,7 +194,7 @@ function SessionDialog({ open, onOpenChange, session, defaults, onChanged, onRev
       <DialogContent className="max-w-lg" data-testid="session-dialog">
         <DialogHeader>
           <DialogTitle>{session ? 'Edit class' : 'Add class'}</DialogTitle>
-          <DialogDescription>Shows as S on the Attendance page for every student in the batch.</DialogDescription>
+          <DialogDescription>Shows as S on the Attendance page for the students you select.</DialogDescription>
         </DialogHeader>
         {session && (
           <div className="flex flex-wrap items-center gap-2 rounded-md border bg-muted/40 px-3 py-2 text-sm">
@@ -164,9 +205,9 @@ function SessionDialog({ open, onOpenChange, session, defaults, onChanged, onRev
             </Button>
           </div>
         )}
-        <form noValidate onSubmit={handleSubmit((v) => save.mutate(v))} className="grid gap-3 sm:grid-cols-2">
+        <form noValidate onSubmit={handleSubmit((v) => (chosen?.length === 0 ? setStudentError(PICK_ONE) : save.mutate(v)))} className="grid gap-3 sm:grid-cols-2">
           <FormField id="session-group" label="Batch" required error={e.classGroupId?.message}>
-            <NativeSelect id="session-group" {...register('classGroupId')} data-testid="session-group">
+            <NativeSelect id="session-group" {...register('classGroupId', { onChange: () => pick(null) })} data-testid="session-group">
               <option value="">Select…</option>
               {groups.data?.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
             </NativeSelect>
@@ -186,14 +227,26 @@ function SessionDialog({ open, onOpenChange, session, defaults, onChanged, onRev
           <FormField id="session-notes" label="Notes" hint="Included in the schedule email">
             <Input id="session-notes" {...register('notes')} placeholder="e.g. Test day" />
           </FormField>
+          {wholeBatch ? (
+            <p role="alert" className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900 sm:col-span-2" data-testid="whole-batch-taken">
+              {wholeBatch.classGroupName} already has a class for the whole batch at {wholeBatch.startTime} that day. To split the batch, edit that class and untick some students first.
+            </p>
+          ) : (
+            <StudentPicker groupId={batchId ? Number(batchId) : null} value={chosen} onChange={pick} error={studentError} taken={taken} />
+          )}
           <DialogFooter className="gap-2 sm:col-span-2">
+            {session && (
+              <Button type="button" variant="outline" onClick={() => { onOpenChange(false); onCancelClass(session) }} data-testid="session-cancel" title="Keep it on the calendar as cancelled, and take it off fees">
+                <Ban /> Cancel class
+              </Button>
+            )}
             {session && (
               <Button type="button" variant="ghost" className="mr-auto text-destructive" onClick={() => remove.mutate()} disabled={remove.isPending} data-testid="session-delete">
                 {remove.isPending ? <Loader2 className="animate-spin" /> : <Trash2 />} Remove
               </Button>
             )}
-            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>
-            <Button type="submit" disabled={save.isPending} data-testid="session-save">{save.isPending && <Loader2 className="animate-spin" />} Save class</Button>
+            <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>Close</Button>
+            <Button type="submit" disabled={save.isPending || !!wholeBatch || day.isLoading || roster.isLoading} data-testid="session-save">{save.isPending && <Loader2 className="animate-spin" />} Save class</Button>
           </DialogFooter>
         </form>
       </DialogContent>
@@ -205,19 +258,28 @@ function SessionDialog({ open, onOpenChange, session, defaults, onChanged, onRev
 function RepeatDialog({ open, onOpenChange, month, groupId }: { open: boolean; onOpenChange: (o: boolean) => void; month: string; groupId: number | '' }) {
   const groups = useClassGroups()
   const invalidate = useInvalidate()
-  const { register, handleSubmit, reset, setError, formState } = useForm<RepeatValues>({ resolver: zodResolver(repeatSchema) })
+  const { register, handleSubmit, reset, setError, watch, formState } = useForm<RepeatValues>({ resolver: zodResolver(repeatSchema) })
+  const [students, setStudents] = useState<StudentSelection>(null)
+  const [studentError, setStudentError] = useState<string>()
+  const pick = (v: StudentSelection) => {
+    setStudents(v)
+    setStudentError(undefined)
+  }
+  const batchId = watch('classGroupId')
 
   useEffect(() => {
-    if (open) reset({ classGroupId: groupId === '' ? '' : String(groupId), weekdays: [], startTime: '17:00', endTime: '18:00', location: '' })
+    if (!open) return
+    pick(null)
+    reset({ classGroupId: groupId === '' ? '' : String(groupId), weekdays: [], startTime: '17:00', endTime: '18:00', location: '' })
   }, [open, groupId, reset])
 
   const save = useMutation({
     mutationFn: (v: RepeatValues) =>
       classCalendarApi.repeatWeekly({
-        classGroupId: Number(v.classGroupId), month, weekdays: v.weekdays as Weekday[], startTime: v.startTime, endTime: v.endTime, location: v.location?.trim() || undefined,
+        classGroupId: Number(v.classGroupId), month, weekdays: v.weekdays as Weekday[], startTime: v.startTime, endTime: v.endTime, location: v.location?.trim() || undefined, studentIds: students,
       }),
     onSuccess: (r) => {
-      toast.success(`Added ${r.created} class${r.created === 1 ? '' : 'es'}${r.skipped ? ` (${r.skipped} day${r.skipped === 1 ? '' : 's'} already had one)` : ''}`)
+      toast.success(`Added ${r.created} class${r.created === 1 ? '' : 'es'}${r.skipped ? ` (${r.skipped} day${r.skipped === 1 ? '' : 's'} skipped, already had a class)` : ''}`)
       invalidate()
       onOpenChange(false)
     },
@@ -232,11 +294,11 @@ function RepeatDialog({ open, onOpenChange, month, groupId }: { open: boolean; o
       <DialogContent className="max-w-lg" data-testid="repeat-dialog">
         <DialogHeader>
           <DialogTitle>Repeat weekly in {formatMonth(month)}</DialogTitle>
-          <DialogDescription>Adds a class on every chosen weekday this month. Days that already have a class for the batch are left as they are.</DialogDescription>
+          <DialogDescription>Adds a class on every chosen weekday this month. Days when any of the selected students already have a class are skipped.</DialogDescription>
         </DialogHeader>
-        <form noValidate onSubmit={handleSubmit((v) => save.mutate(v))} className="grid gap-3 sm:grid-cols-2">
+        <form noValidate onSubmit={handleSubmit((v) => (students?.length === 0 ? setStudentError(PICK_ONE) : save.mutate(v)))} className="grid gap-3 sm:grid-cols-2">
           <FormField id="repeat-group" label="Batch" required error={e.classGroupId?.message} className="sm:col-span-2">
-            <NativeSelect id="repeat-group" {...register('classGroupId')} data-testid="repeat-group">
+            <NativeSelect id="repeat-group" {...register('classGroupId', { onChange: () => pick(null) })} data-testid="repeat-group">
               <option value="">Select…</option>
               {groups.data?.map((g) => <option key={g.id} value={g.id}>{g.name}</option>)}
             </NativeSelect>
@@ -262,6 +324,7 @@ function RepeatDialog({ open, onOpenChange, month, groupId }: { open: boolean; o
           <FormField id="repeat-location" label="Location" className="sm:col-span-2">
             <Input id="repeat-location" {...register('location')} />
           </FormField>
+          <StudentPicker groupId={batchId ? Number(batchId) : null} value={students} onChange={pick} error={studentError} />
           <DialogFooter className="sm:col-span-2">
             <Button type="button" variant="outline" onClick={() => onOpenChange(false)}>Cancel</Button>
             <Button type="submit" disabled={save.isPending} data-testid="repeat-save">{save.isPending && <Loader2 className="animate-spin" />} Add classes</Button>
@@ -473,6 +536,9 @@ function describeChange(c: ClassChangeInput, batchName: string) {
   const when = (date: string, start?: string, end?: string) => `${formatDate(date, 'EEE, MMM d')}${start ? `, ${start}–${end}` : ''}`
   if (c.kind === 'ADDED') return `A new ${batchName} class on ${when(c.date, c.startTime, c.endTime)}.`
   if (c.kind === 'CANCELLED') return `The ${batchName} class on ${when(c.date, c.startTime, c.endTime)} was removed (parents will be told it is cancelled).`
+  const moved = c.date !== c.previousDate || c.startTime !== c.previousStartTime || c.endTime !== c.previousEndTime || (c.location ?? null) !== (c.previousLocation ?? null)
+  const regrouped = !sameStudents(c.studentIds, c.previousStudentIds ?? null)
+  if (regrouped && !moved) return `The students for the ${batchName} class on ${when(c.date, c.startTime, c.endTime)} changed. Only families added to or taken off the class are listed.`
   return `The ${batchName} class on ${when(c.previousDate!, c.previousStartTime, c.previousEndTime)} is now on ${when(c.date, c.startTime, c.endTime)}${c.location ? ` at ${c.location}` : ''}.`
 }
 
@@ -511,7 +577,7 @@ function SendScheduleDialog({ open, onOpenChange, month, batches, onReview }: {
       <DialogContent className="max-w-lg" data-testid="send-schedule-dialog">
         <DialogHeader>
           <DialogTitle>Send the {formatMonth(month)} schedule</DialogTitle>
-          <DialogDescription>Each batch's parents get that batch's class dates and times.</DialogDescription>
+          <DialogDescription>Each family gets the dates and times of the classes their child is scheduled for.</DialogDescription>
         </DialogHeader>
         <ul className="list-disc space-y-0.5 pl-5 text-sm">
           {batches.map(([id, b]) => <li key={id}>{b.name} — {b.count} class{b.count === 1 ? '' : 'es'}</li>)}
@@ -546,6 +612,8 @@ export function ClassCalendarPage() {
   const q = useQuery({ queryKey: ['class-calendar', month, groupId], queryFn: () => classCalendarApi.list(month, groupId) })
 
   const [editing, setEditing] = useState<{ session: ClassSession | null; date: string } | null>(null)
+  const [cancelling, setCancelling] = useState<ClassSession | null>(null)
+  const invalidate = useInvalidate()
   const [repeatOpen, setRepeatOpen] = useState(false)
   const [clearOpen, setClearOpen] = useState(false)
   const [emailOpen, setEmailOpen] = useState(false)
@@ -586,9 +654,10 @@ export function ClassCalendarPage() {
   // What the email will cover: per batch, how many classes are on the calendar this month.
   const perBatch = useMemo(() => {
     const m = new Map<number, { name: string; count: number }>()
-    q.data?.forEach((s) => m.set(s.classGroupId, { name: s.classGroupName, count: (m.get(s.classGroupId)?.count ?? 0) + 1 }))
+    q.data?.filter((s) => !s.cancelled).forEach((s) => m.set(s.classGroupId, { name: s.classGroupName, count: (m.get(s.classGroupId)?.count ?? 0) + 1 }))
     return [...m.entries()]
   }, [q.data])
+  const cancelledCount = q.data?.filter((s) => s.cancelled).length ?? 0
 
   const remindToday = () => setReview({
     title: "Today's class reminders",
@@ -634,7 +703,7 @@ export function ClassCalendarPage() {
 
       {locked && (
         <p className="mb-3 rounded-md border bg-muted px-3 py-2 text-sm text-muted-foreground" role="status" data-testid="month-locked">
-          {formatMonth(month)} is a past month, so its class schedule is view only.
+          {formatMonth(month)} is a past month, so its class schedule is view only. You can still click a class to cancel it and take it off fees.
         </p>
       )}
       {q.isLoading ? (
@@ -667,16 +736,18 @@ export function ClassCalendarPage() {
                         <button
                           key={s.id}
                           type="button"
-                          className={cn('block w-full truncate rounded border px-1.5 py-0.5 text-left text-[11px] font-medium leading-tight', colourOf(s.classGroupId), locked && 'cursor-default')}
+                          className={cn('block w-full truncate rounded border px-1.5 py-0.5 text-left text-[11px] font-medium leading-tight', s.cancelled ? 'border-dashed bg-muted text-muted-foreground line-through' : colourOf(s.classGroupId))}
                           onClick={(e) => {
                             e.stopPropagation()
-                            if (!locked) setEditing({ session: s, date })
+                            if (locked || s.cancelled) setCancelling(s)
+                            else setEditing({ session: s, date })
                           }}
-                          title={`${s.classGroupName} ${s.startTime}–${s.endTime}${s.location ? ` · ${s.location}` : ''}${s.notes ? ` · ${s.notes}` : ''}`}
+                          title={`${s.cancelled ? `Cancelled${s.cancelReason ? ` (${s.cancelReason})` : ''}: ` : ''}${s.classGroupName} ${s.startTime}–${s.endTime}${s.location ? ` · ${s.location}` : ''}${s.notes ? ` · ${s.notes}` : ''}${s.studentNames ? ` · Only: ${s.studentNames.join(', ')}` : ''}`}
                           data-testid={`session-${s.classGroupName}-${date}`}
                         >
                           {groupId === '' && <span className="font-semibold">{s.classGroupName} </span>}
                           {s.startTime}
+                          {s.studentNames && <span className="font-normal"> · {s.studentNames.length} kid{s.studentNames.length === 1 ? '' : 's'}</span>}
                         </button>
                       ))}
                     </div>
@@ -689,6 +760,7 @@ export function ClassCalendarPage() {
             {perBatch.length === 0
               ? (locked ? 'No classes were scheduled this month.' : 'No classes yet this month. Click a day to add one, or use Repeat weekly.')
               : perBatch.map(([, b]) => `${b.name}: ${b.count} class${b.count === 1 ? '' : 'es'}`).join(' · ')}
+            {cancelledCount > 0 && ` · ${cancelledCount} cancelled`}
           </p>
           {reminders.data && (
             <p className="mt-1 flex items-center gap-1.5 text-sm text-muted-foreground" data-testid="reminder-summary">
@@ -699,7 +771,15 @@ export function ClassCalendarPage() {
         </>
       )}
 
-      <SessionDialog open={!!editing} onOpenChange={(o) => !o && setEditing(null)} session={editing?.session ?? null} defaults={defaults} onChanged={offerNotice} onReview={setReview} />
+      <SessionDialog open={!!editing} onOpenChange={(o) => !o && setEditing(null)} session={editing?.session ?? null} defaults={defaults} onChanged={offerNotice} onReview={setReview} onCancelClass={setCancelling} />
+      <CancelClassDialog
+        session={cancelling}
+        onClose={() => setCancelling(null)}
+        onSaved={(s) => {
+          invalidate()
+          offerNotice({ kind: s.cancelled ? 'CANCELLED' : 'ADDED', classGroupId: s.classGroupId, date: s.date, startTime: s.startTime, endTime: s.endTime, location: s.location, studentIds: s.studentIds })
+        }}
+      />
       <ReminderSettingsDialog open={settingsOpen} onOpenChange={setSettingsOpen} current={reminders.data} />
       <ReviewMessagesDialog request={review} onClose={() => setReview(null)} />
       <ClearDialog open={clearOpen} onOpenChange={setClearOpen} month={month} groupId={groupId} />

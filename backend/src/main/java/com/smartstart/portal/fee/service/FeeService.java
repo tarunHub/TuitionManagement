@@ -3,6 +3,9 @@ package com.smartstart.portal.fee.service;
 import com.smartstart.portal.attendance.dto.AttendanceDtos.StudentAttendanceCount;
 import com.smartstart.portal.attendance.repository.AttendanceRepository;
 import com.smartstart.portal.calendar.service.ClassCalendarChanged;
+import com.smartstart.portal.calendar.entity.ClassSession;
+import com.smartstart.portal.calendar.service.ClassDays;
+import com.smartstart.portal.calendar.service.PastClassCancellation;
 import com.smartstart.portal.common.exception.BadRequestException;
 import com.smartstart.portal.common.exception.NotFoundException;
 import com.smartstart.portal.classgroup.entity.ClassGroup;
@@ -96,7 +99,7 @@ public class FeeService {
                 .collect(Collectors.toMap(StudentAttendanceCount::studentId, Function.identity()));
         Map<Long, MonthlyFee> existing = feeRepository.findByMonthWithStudent(feeMonth).stream()
                 .collect(Collectors.toMap(f -> f.getStudent().getId(), Function.identity()));
-        Map<Long, List<LocalDate>> classDates = scheduleCalendar.classDatesByGroup(month);
+        ClassDays classDays = scheduleCalendar.classDays(month);
 
         List<Student> active = studentRepository.findAllActive();
         Map<Long, ClassGroup> groups = batchHistory.groupsIn(month, active);
@@ -122,8 +125,8 @@ public class FeeService {
             }
             StudentAttendanceCount c = counts.get(student.getId());
             fee.setClassesHeld(c == null ? 0 : (int) c.held());
-            if (fee.getId() == null || !classDates.isEmpty()) {
-                applySchedule(fee, groups.get(student.getId()), classDates);
+            if (fee.getId() == null || !classDays.isEmpty()) {
+                applySchedule(fee, groups.get(student.getId()), classDays);
             }
             toSave.add(fee);
         }
@@ -143,24 +146,51 @@ public class FeeService {
             if (monthLock.isPast(month)) {
                 continue;
             }
-            Map<Long, List<LocalDate>> classDates = scheduleCalendar.classDatesByGroup(month);
+            ClassDays classDays = scheduleCalendar.classDays(month);
             List<MonthlyFee> fees = feeRepository.findByMonthWithStudent(month.atDay(1));
             Map<Long, ClassGroup> groups = groupsFor(month, fees);
-            fees.forEach(f -> applySchedule(f, groups.get(f.getStudent().getId()), classDates));
+            fees.forEach(f -> applySchedule(f, groups.get(f.getStudent().getId()), classDays));
             log.info("Recounted classes scheduled for {} fee(s) in {}", fees.size(), month);
         }
     }
 
     /**
-     * Scheduled = the batch's calendar days in the month on or after the enrollment date; due = scheduled × rate.
+     * A class in a past month was cancelled (or that was undone): one class comes off (or goes back on) the bills of
+     * the students it was for. Everything else on past bills stays final, and payments aren't touched.
+     */
+    @EventListener
+    @Transactional
+    public void onPastClassCancellation(PastClassCancellation event) {
+        ClassSession session = event.session();
+        int change = event.cancelled() ? -1 : 1;
+        YearMonth month = YearMonth.from(session.getClassDate());
+        List<MonthlyFee> fees = feeRepository.findByMonthWithStudent(month.atDay(1));
+        Map<Long, ClassGroup> groups = groupsFor(month, fees);
+        int changed = 0;
+        for (MonthlyFee fee : fees) {
+            Student s = fee.getStudent();
+            if (event.absentStudentIds().contains(s.getId())) {
+                fee.setClassesHeld(Math.max(0, fee.getClassesHeld() + change));
+            }
+            boolean billed = BatchHistoryService.sameGroup(groups.get(s.getId()), session.getClassGroup()) && session.includes(s.getId())
+                    && (s.getEnrollmentDate() == null || !session.getClassDate().isBefore(s.getEnrollmentDate()));
+            if (billed) {
+                int scheduled = fee.getClassesScheduled() == null ? 0 : fee.getClassesScheduled();
+                fee.setClassesScheduled(Math.max(0, scheduled + change));
+                fee.setAmountDue(calculator.amountDue(fee.getClassesScheduled(), fee.getRate()));
+                changed++;
+            }
+        }
+        log.info("{} class {} on {}: {} past fee(s) adjusted", event.cancelled() ? "Cancelled" : "Restored",
+                session.getId(), session.getClassDate(), changed);
+    }
+
+    /**
+     * Scheduled = the batch's classes in the month the student is called to, on or after the enrollment date; due = scheduled × rate.
      * A month with no classes on the calendar at all (before the calendar was used) leaves existing fees alone.
      */
-    private void applySchedule(MonthlyFee fee, ClassGroup group, Map<Long, List<LocalDate>> classDates) {
-        Student s = fee.getStudent();
-        List<LocalDate> dates = group == null ? List.of() : classDates.getOrDefault(group.getId(), List.of());
-        int scheduled = (int) dates.stream()
-                .filter(d -> s.getEnrollmentDate() == null || !d.isBefore(s.getEnrollmentDate()))
-                .count();
+    private void applySchedule(MonthlyFee fee, ClassGroup group, ClassDays classDays) {
+        int scheduled = classDays.of(fee.getStudent(), group).size();
         fee.setClassesScheduled(scheduled);
         fee.setScheduledOverride(false);
         fee.setAmountDue(calculator.amountDue(scheduled, fee.getRate()));

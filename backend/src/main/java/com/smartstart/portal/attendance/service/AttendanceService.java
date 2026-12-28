@@ -1,5 +1,6 @@
 package com.smartstart.portal.attendance.service;
 
+import com.smartstart.portal.calendar.service.ClassDays;
 import com.smartstart.portal.calendar.service.ClassSessionService;
 import com.smartstart.portal.attendance.dto.AttendanceDtos.AttendanceCell;
 import com.smartstart.portal.attendance.dto.AttendanceDtos.AttendanceGridResponse;
@@ -19,7 +20,6 @@ import com.smartstart.portal.common.exception.NotFoundException;
 import com.smartstart.portal.common.util.AppTime;
 import com.smartstart.portal.fee.service.FeeCalculator;
 import com.smartstart.portal.student.entity.Student;
-import com.smartstart.portal.classgroup.entity.ClassGroup;
 import com.smartstart.portal.student.repository.StudentRepository;
 import com.smartstart.portal.student.service.MonthRoster;
 import lombok.RequiredArgsConstructor;
@@ -68,7 +68,7 @@ public class AttendanceService {
         // Students and batches as they were in that month, so later moves don't rewrite past months.
         MonthRoster.Roster roster = monthRoster.forMonth(month, groupId);
         List<Student> students = roster.students();
-        Map<Long, Set<LocalDate>> classDays = classSessions.datesByGroup(month);
+        ClassDays classDays = classSessions.classDays(month);
         Map<Long, AttendanceStatus[]> cellsByStudent = new HashMap<>();
         if (!students.isEmpty()) {
             Set<Long> ids = students.stream().map(Student::getId).collect(Collectors.toSet());
@@ -98,7 +98,7 @@ public class AttendanceService {
             rows.add(new GridRow(s.getId(), s.getStudentCode(), s.getFullName(),
                     roster.groupName(s),
                     Collections.unmodifiableList(java.util.Arrays.asList(cells)),
-                    scheduledDays(s, roster.groupOf(s), month, classDays),
+                    scheduledDays(classDays.of(s, roster.groupOf(s)), month),
                     present, absent, present + absent, calculator.attendancePct(present, present + absent)));
         }
 
@@ -110,7 +110,7 @@ public class AttendanceService {
 
     /**
      * Applies a batch of cell changes atomically. Rule 7: only ACTIVE students. A future date can be marked only
-     * when the student's batch has a class on the calendar that day (clearing a future mark is always allowed).
+     * when the student has a class on the calendar that day (clearing a future mark is always allowed).
      */
     @Transactional
     public BulkUpdateResult bulkUpdate(List<AttendanceUpdate> updates) {
@@ -145,17 +145,14 @@ public class AttendanceService {
         LocalDate min = byKey.keySet().stream().map(Key::date).min(LocalDate::compareTo).orElseThrow();
         LocalDate max = byKey.keySet().stream().map(Key::date).max(LocalDate::compareTo).orElseThrow();
         if (max.isAfter(today)) {
-            Map<Long, Set<LocalDate>> classDays = classSessions.datesByGroup(today.plusDays(1), max);
+            ClassDays classDays = classSessions.classDays(today.plusDays(1), max);
             for (Map.Entry<Key, AttendanceUpdate> e : byKey.entrySet()) {
                 LocalDate date = e.getKey().date();
                 if (!date.isAfter(today) || e.getValue().status() == null) {
                     continue;
                 }
                 Student s = students.get(e.getKey().studentId());
-                boolean scheduled = s.getClassGroup() != null
-                        && classDays.getOrDefault(s.getClassGroup().getId(), Set.of()).contains(date)
-                        && (s.getEnrollmentDate() == null || !date.isBefore(s.getEnrollmentDate()));
-                if (!scheduled) {
+                if (!classDays.of(s, s.getClassGroup()).contains(date)) {
                     throw new BadRequestException("FUTURE_DATE", "A future date can only be marked when "
                             + s.getStudentCode() + " has a class on the calendar that day (" + date + ")", "date");
                 }
@@ -219,13 +216,11 @@ public class AttendanceService {
         return new StudentAttendanceHistory(months, entries);
     }
 
-    /** Class-calendar days of the student's batch, from the enrollment date on (a new student owes nothing earlier). */
-    private static List<Boolean> scheduledDays(Student s, ClassGroup group, YearMonth month, Map<Long, Set<LocalDate>> classDays) {
-        Set<LocalDate> days = group == null ? Set.of() : classDays.getOrDefault(group.getId(), Set.of());
+    /** One flag per day of the month: true = the student has class that day. */
+    private static List<Boolean> scheduledDays(Set<LocalDate> days, YearMonth month) {
         List<Boolean> out = new ArrayList<>(month.lengthOfMonth());
         for (int d = 1; d <= month.lengthOfMonth(); d++) {
-            LocalDate date = month.atDay(d);
-            out.add(days.contains(date) && (s.getEnrollmentDate() == null || !date.isBefore(s.getEnrollmentDate())));
+            out.add(days.contains(month.atDay(d)));
         }
         return Collections.unmodifiableList(out);
     }
